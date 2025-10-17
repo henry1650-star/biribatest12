@@ -1,0 +1,535 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Biriba Card Game</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body>
+  <div id="root">
+    <div class="min-h-screen bg-gradient-to-br from-green-800 to-green-600 flex items-center justify-center">
+      <div class="text-white text-2xl">Loading...</div>
+    </div>
+  </div>
+
+  <script type="module">
+    import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js';
+    import {
+      getDatabase,
+      ref,
+      set,
+      get,
+      onValue,
+      runTransaction,
+      push
+    } from 'https://www.gstatic.com/firebasejs/10.7.1/firebase-database.js';
+
+    // --- Firebase config (yours) ---
+    const firebaseConfig = {
+      apiKey: "AIzaSyBSpMtjkrhm0m-XHF_gitmQ8_R7Ao4yUS0",
+      authDomain: "biriba-claude.firebaseapp.com",
+      databaseURL: "https://biriba-claude-default-rtdb.firebaseio.com",
+      projectId: "biriba-claude",
+      storageBucket: "biriba-claude.firebasestorage.app",
+      messagingSenderId: "499017543053",
+      appId: "1:499017543053:web:63e87ba6d75fc4b5e2e1c4"
+    };
+
+    const app = initializeApp(firebaseConfig);
+    const database = getDatabase(app);
+
+    // ---------- card helpers ----------
+    const SUITS = ['♠', '♥', '♦', '♣'];
+    const RANKS = ['A', '2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K'];
+
+    function createDeck() {
+      const deck = [];
+      for (let i = 0; i < 2; i++) {
+        for (const suit of SUITS) {
+          for (const rank of RANKS) {
+            deck.push({ suit, rank, id: `${suit}-${rank}-${i}-${Math.random().toString(36).slice(2,6)}` });
+          }
+        }
+        deck.push({ suit: 'JOKER', rank: 'JOKER', id: `JOKER-${i}-a-${Math.random().toString(36).slice(2,6)}` });
+        deck.push({ suit: 'JOKER', rank: 'JOKER', id: `JOKER-${i}-b-${Math.random().toString(36).slice(2,6)}` });
+      }
+      return deck;
+    }
+
+    function shuffle(arr) {
+      const a = [...arr];
+      for (let i = a.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [a[i], a[j]] = [a[j], a[i]];
+      }
+      return a;
+    }
+
+    // ---------- normalization helpers ----------
+    function toArray(val) {
+      if (Array.isArray(val)) return val;
+      if (val && typeof val === 'object') return Object.values(val);
+      return [];
+    }
+    function normTeams(rawTeams) {
+      const t = (rawTeams && typeof rawTeams === 'object') ? rawTeams : {};
+      return { A: toArray(t.A), B: toArray(t.B) };
+    }
+    function deepNormalize(raw) {
+      const base = raw || {};
+      return {
+        state: base.state ?? 'lobby',
+        deck: Array.isArray(base.deck) ? base.deck : [],
+        discardPile: Array.isArray(base.discardPile) ? base.discardPile : [],
+        trumpSuit: base.trumpSuit ?? null,
+        scores: base.scores ?? { A: 0, B: 0 },
+        roundScores: base.roundScores ?? { A: 0, B: 0 },
+        currentPlayerIndex: Number.isInteger(base.currentPlayerIndex) ? base.currentPlayerIndex : 0,
+        createdAt: base.createdAt ?? Date.now(),
+        players: (base.players && typeof base.players === 'object') ? base.players : {},
+        teams: normTeams(base.teams),
+        hands: (base.hands && typeof base.hands === 'object') ? base.hands : {},
+        biribakis: (base.biribakis && typeof base.biribakis === 'object')
+          ? { A: toArray(base.biribakis.A), B: toArray(base.biribakis.B) }
+          : { A: [], B: [] },
+        melds: (base.melds && typeof base.melds === 'object')
+          ? { A: toArray(base.melds.A), B: toArray(base.melds.B) }
+          : { A: [], B: [] },
+        hasBiribaki: (base.hasBiribaki && typeof base.hasBiribaki === 'object') ? base.hasBiribaki : {},
+        hasPickedBiribaki: (base.hasPickedBiribaki && typeof base.hasPickedBiribaki === 'object')
+          ? { A: !!base.hasPickedBiribaki.A, B: !!base.hasPickedBiribaki.B }
+          : { A: false, B: false },
+        turnOrder: Array.isArray(base.turnOrder) ? base.turnOrder : [],
+        // gameLog is stored as a pushed object list later; UI doesn’t consume it now
+      };
+    }
+
+    class Game {
+      constructor() {
+        this.gameId = '';
+        this.playerId = Math.random().toString(36).substr(2, 9);
+        this.playerName = '';
+        this.state = null;
+        this.msg = '';
+        this.copied = false;
+
+        // local-only UI state
+        this.selectedCardId = null;   // card id selected to discard
+        this.discardedThisTurn = false;
+      }
+
+      async init() {
+        try {
+          console.log('Initializing game...');
+          const params = new URLSearchParams(window.location.search);
+          const gid = params.get('game');
+
+          if (gid) {
+            this.gameId = gid;
+            const snap = await get(ref(database, `games/${gid}`));
+            if (!snap.val()) await this.createGame(gid);
+          } else {
+            const newId = Math.random().toString(36).substr(2, 9);
+            this.gameId = newId;
+            window.history.pushState({}, '', `?game=${newId}`);
+            await this.createGame(newId);
+          }
+
+          onValue(
+            ref(database, `games/${this.gameId}`),
+            (s) => {
+              const raw = s.val() || {};
+              const prev = this.state;
+              this.state = deepNormalize(raw);
+
+              // reset per-turn local flags when turn changes
+              if (prev && (prev.currentPlayerIndex !== this.state.currentPlayerIndex || prev.state !== this.state.state)) {
+                this.selectedCardId = null;
+                this.discardedThisTurn = false;
+              }
+
+              // If lobby is full, promote to "ready" once (idempotent).
+              this.maybePromoteLobby();
+
+              this.render();
+            },
+            (error) => {
+              console.error('Firebase listener error:', error);
+              this.showError('Connection error. Please refresh the page.');
+            }
+          );
+        } catch (error) {
+          console.error('Init error:', error);
+          this.showError('Failed to initialize game. Please refresh the page.');
+        }
+      }
+
+      showError(message) {
+        document.getElementById('root').innerHTML = `
+          <div class="min-h-screen bg-gradient-to-br from-green-800 to-green-600 flex items-center justify-center p-4">
+            <div class="bg-white rounded-lg shadow-2xl p-6 max-w-md">
+              <h2 class="text-xl font-bold text-red-600 mb-4">Error</h2>
+              <p class="text-gray-700">${message}</p>
+              <button onclick="location.reload()" class="mt-4 px-6 py-2 bg-blue-600 text-white rounded hover:bg-blue-700">
+                Reload Page
+              </button>
+            </div>
+          </div>
+        `;
+      }
+
+      async createGame(id) {
+        await set(ref(database, `games/${id}`), {
+          players: {},
+          teams: { A: [], B: [] },
+          state: 'lobby',
+          deck: [],
+          hands: {},
+          biribakis: { A: [], B: [] },
+          discardPile: [],
+          trumpSuit: null,
+          melds: { A: [], B: [] },
+          scores: { A: 0, B: 0 },
+          roundScores: { A: 0, B: 0 },
+          currentPlayerIndex: 0,
+          hasBiribaki: {},
+          hasPickedBiribaki: { A: false, B: false },
+          gameLog: [],
+          turnOrder: [],
+          createdAt: Date.now()
+        });
+      }
+
+      // Promote lobby -> ready
+      async maybePromoteLobby() {
+        const teams = this.state?.teams ?? { A: [], B: [] };
+        const total = (teams.A?.length || 0) + (teams.B?.length || 0);
+        if (this.state?.state !== 'lobby' || total !== 4) return;
+
+        const gameRef = ref(database, `games/${this.gameId}`);
+        await runTransaction(gameRef, (current) => {
+          if (!current) return current;
+          if (current.state !== 'lobby') return current;
+          const A = Array.isArray(current.teams?.A) ? current.teams.A : [];
+          const B = Array.isArray(current.teams?.B) ? current.teams.B : [];
+          if (A.length + B.length !== 4) return current;
+          const order = [A[0], B[0], A[1], B[1]].filter(Boolean);
+          return { ...current, state: 'ready', turnOrder: order, currentPlayerIndex: 0 };
+        });
+      }
+
+      async startGame() {
+        const gameRef = ref(database, `games/${this.gameId}`);
+        await runTransaction(gameRef, (current) => {
+          if (!current) return current;
+          if (current.state !== 'ready') return current;
+          const A = Array.isArray(current.teams?.A) ? current.teams.A : [];
+          const B = Array.isArray(current.teams?.B) ? current.teams.B : [];
+          const order = Array.isArray(current.turnOrder) && current.turnOrder.length
+            ? current.turnOrder
+            : [A[0], B[0], A[1], B[1]].filter(Boolean);
+
+          let deck = shuffle(createDeck());
+          const hands = { ...(current.hands || {}) };
+          const handSize = 11;
+          for (const pid of order) {
+            hands[pid] = deck.slice(0, handSize);
+            deck = deck.slice(handSize);
+          }
+          const discardPile = deck.length ? [deck[0]] : [];
+          deck = deck.length ? deck.slice(1) : [];
+
+          return { ...current, state: 'playing', turnOrder: order, hands, deck, discardPile, currentPlayerIndex: 0, roundScores: { A: 0, B: 0 } };
+        });
+      }
+
+      // ----- Actions for current player -----
+      isMyTurn() {
+        const order = this.state?.turnOrder || [];
+        return order[this.state?.currentPlayerIndex || 0] === this.playerId;
+      }
+
+      async drawCard() {
+        if (!this.isMyTurn()) return;
+        const gameRef = ref(database, `games/${this.gameId}`);
+        await runTransaction(gameRef, (current) => {
+          if (!current || current.state !== 'playing') return current;
+          const order = Array.isArray(current.turnOrder) ? current.turnOrder : [];
+          const pid = order[current.currentPlayerIndex || 0];
+          if (pid !== this.playerId) return current; // enforce
+          const deck = Array.isArray(current.deck) ? current.deck : [];
+          if (deck.length === 0) return current; // no reshuffle yet
+          const card = deck[0];
+          const newDeck = deck.slice(1);
+          const hands = { ...(current.hands || {}) };
+          const myHand = Array.isArray(hands[this.playerId]) ? hands[this.playerId] : [];
+          hands[this.playerId] = [...myHand, card];
+          return { ...current, deck: newDeck, hands };
+        });
+      }
+
+      async discardSelected() {
+        if (!this.isMyTurn()) return;
+        const cid = this.selectedCardId;
+        if (!cid) { this.msg = 'Select a card to discard'; this.render(); return; }
+        const gameRef = ref(database, `games/${this.gameId}`);
+        await runTransaction(gameRef, (current) => {
+          if (!current || current.state !== 'playing') return current;
+          const order = Array.isArray(current.turnOrder) ? current.turnOrder : [];
+          const pid = order[current.currentPlayerIndex || 0];
+          if (pid !== this.playerId) return current;
+
+          const hands = { ...(current.hands || {}) };
+          const myHand = Array.isArray(hands[this.playerId]) ? hands[this.playerId] : [];
+          const idx = myHand.findIndex(c => c && c.id === cid);
+          if (idx === -1) return current;
+
+          const card = myHand[idx];
+          const newHand = [...myHand.slice(0, idx), ...myHand.slice(idx + 1)];
+          hands[this.playerId] = newHand;
+
+          const discardPile = Array.isArray(current.discardPile) ? current.discardPile : [];
+          const newDiscard = [card, ...discardPile]; // top first
+
+          return { ...current, hands, discardPile: newDiscard };
+        });
+        this.selectedCardId = null;
+        this.discardedThisTurn = true;
+        this.render();
+      }
+
+      async endTurn() {
+        if (!this.isMyTurn()) return;
+        if (!this.discardedThisTurn) { this.msg = 'You must discard before ending your turn.'; this.render(); return; }
+        const gameRef = ref(database, `games/${this.gameId}`);
+        await runTransaction(gameRef, (current) => {
+          if (!current || current.state !== 'playing') return current;
+          const order = Array.isArray(current.turnOrder) ? current.turnOrder : [];
+          const pid = order[current.currentPlayerIndex || 0];
+          if (pid !== this.playerId) return current;
+          const next = order.length ? ( (current.currentPlayerIndex || 0) + 1 ) % order.length : 0;
+          return { ...current, currentPlayerIndex: next };
+        });
+        this.discardedThisTurn = false;
+      }
+      // -------------------------------------
+
+      async join(name, team) {
+        if (!name.trim()) { this.msg = 'Enter name'; this.render(); return; }
+
+        const teams = this.state?.teams ?? { A: [], B: [] };
+        let t = team;
+        if (teams.A.length >= 2 && team === 'A') t = 'B';
+        if (teams.B.length >= 2 && team === 'B') t = 'A';
+        if ((teams[t] ?? []).length >= 2) { this.msg = 'Teams full'; this.render(); return; }
+
+        try {
+          await set(ref(database, `games/${this.gameId}/players/${this.playerId}`), { id: this.playerId, name });
+          await runTransaction(ref(database, `games/${this.gameId}/teams/${t}`), (current) => {
+            const list = toArray(current);
+            if (list.includes(this.playerId)) return list;
+            if (list.length >= 2) return list;
+            return [...list, this.playerId];
+          });
+          await push(ref(database, `games/${this.gameId}/gameLog`), { msg: `${name} joined ${t}`, time: Date.now() });
+          this.playerName = name;
+          this.msg = '';
+        } catch (err) {
+          console.error('Join failed:', err);
+          this.msg = 'Join failed. Please try again.';
+        } finally {
+          this.render();
+        }
+      }
+
+      share() {
+        const url = `${window.location.origin}${window.location.pathname}?game=${this.gameId}`;
+        if (navigator.clipboard?.writeText) {
+          navigator.clipboard.writeText(url).then(() => {
+            this.copied = true;
+            setTimeout(() => { this.copied = false; this.render(); }, 2000);
+            this.render();
+          }).catch(() => { prompt('Copy this link:', url); });
+        } else {
+          prompt('Copy this link:', url);
+        }
+      }
+
+      get myTeam() {
+        const teams = this.state?.teams ?? { A: [], B: [] };
+        return teams.A?.includes(this.playerId) ? 'A' : (teams.B?.includes(this.playerId) ? 'B' : null);
+      }
+
+      // ---------- UI helpers ----------
+      cardBadge(card, selected) {
+        const isRed = (card.suit === '♥' || card.suit === '♦');
+        const base = 'px-2 py-1 rounded border text-sm cursor-pointer select-none';
+        const color = isRed ? 'border-red-300 bg-white text-red-600' : 'border-slate-300 bg-white text-slate-800';
+        const sel = selected ? ' ring-2 ring-emerald-500' : '';
+        return '<div class="' + base + ' ' + color + sel + '" ' +
+               'onclick="game.selectCard(\'' + card.id + '\')">' +
+               (card.rank === 'JOKER' ? '🃏 JOKER' : (card.rank + ' ' + card.suit)) +
+               '</div>';
+      }
+
+      selectCard(cid) {
+        if (!this.isMyTurn()) return;
+        this.selectedCardId = (this.selectedCardId === cid) ? null : cid;
+        this.render();
+      }
+
+      render() {
+        if (!this.state) {
+          document.getElementById('root').innerHTML = `
+            <div class="min-h-screen bg-gradient-to-br from-green-800 to-green-600 flex items-center justify-center">
+              <div class="text-white text-2xl">Loading...</div>
+            </div>`;
+          return;
+        }
+
+        const teams = this.state.teams ?? { A: [], B: [] };
+        const players = this.state.players ?? {};
+        const aLen = teams.A?.length || 0;
+        const bLen = teams.B?.length || 0;
+        const total = aLen + bLen;
+
+        const teamAList = (teams.A || []).map(pid => {
+          const p = players[pid];
+          return '<div>' + (p ? p.name : 'Player') + '</div>';
+        }).join('');
+        const teamBList = (teams.B || []).map(pid => {
+          const p = players[pid];
+          return '<div>' + (p ? p.name : 'Player') + '</div>';
+        }).join('');
+
+        let mainPanel = '';
+
+        if (this.state.state === 'lobby') {
+          const joinPanel =
+            '<div class="space-y-4">' +
+              '<input type="text" id="pname" placeholder="Enter your name" class="w-full px-4 py-2 border rounded" />' +
+              '<div class="grid grid-cols-2 gap-4">' +
+                '<button onclick="game.join(document.getElementById(\'pname\').value, \'A\')" ' +
+                  (aLen >= 2 ? 'disabled' : '') +
+                  ' class="px-6 py-3 bg-blue-600 text-white rounded disabled:bg-gray-400 hover:bg-blue-700">Team A (' + aLen + '/2)</button>' +
+                '<button onclick="game.join(document.getElementById(\'pname\').value, \'B\')" ' +
+                  (bLen >= 2 ? 'disabled' : '') +
+                  ' class="px-6 py-3 bg-red-600 text-white rounded disabled:bg-gray-400 hover:bg-red-700">Team B (' + bLen + '/2)</button>' +
+              '</div>' +
+            '</div>';
+
+          const teamsPanel =
+            '<div class="grid grid-cols-2 gap-4">' +
+              '<div class="p-4 bg-blue-100 rounded"><h3 class="font-bold text-blue-800 mb-2">Team A</h3>' + teamAList + '</div>' +
+              '<div class="p-4 bg-red-100 rounded"><h3 class="font-bold text-red-800 mb-2">Team B</h3>' + teamBList + '</div>' +
+            '</div>' +
+            '<div class="text-center text-gray-600 text-sm mt-4">Waiting for ' + Math.max(0, 4 - total) + ' more players...</div>';
+
+          mainPanel = joinPanel + teamsPanel;
+        } else if (this.state.state === 'ready') {
+          const orderNames = (this.state.turnOrder || []).map(pid => (players[pid]?.name || 'Player')).join(' → ');
+          mainPanel =
+            '<div class="space-y-4">' +
+              '<div class="grid grid-cols-2 gap-4">' +
+                '<div class="p-4 bg-blue-100 rounded"><h3 class="font-bold text-blue-800 mb-2">Team A</h3>' + teamAList + '</div>' +
+                '<div class="p-4 bg-red-100 rounded"><h3 class="font-bold text-red-800 mb-2">Team B</h3>' + teamBList + '</div>' +
+              '</div>' +
+              '<div class="p-3 bg-green-50 rounded border border-green-200 text-green-800">Turn order: ' + orderNames + '</div>' +
+              '<div class="text-center"><button class="px-6 py-3 bg-emerald-600 text-white rounded hover:bg-emerald-700" onclick="game.startGame()">Start Game</button></div>' +
+            '</div>';
+        } else if (this.state.state === 'playing') {
+          // whose turn?
+          const order = this.state.turnOrder || [];
+          const currentPid = order[this.state.currentPlayerIndex || 0];
+          const currentName = players[currentPid]?.name || 'Player';
+          const myHand = (this.state.hands && this.state.hands[this.playerId]) ? this.state.hands[this.playerId] : [];
+          const isMyTurn = this.isMyTurn();
+
+          // discard top
+          const top = (this.state.discardPile && this.state.discardPile[0]) ? this.state.discardPile[0] : null;
+          const topBadge = top
+            ? ('<div class="px-3 py-2 rounded border bg-white inline-block">' +
+               (top.rank === 'JOKER' ? '🃏 JOKER' : (top.rank + ' ' + top.suit)) + '</div>')
+            : '<div class="text-gray-500">Empty</div>';
+
+          // players info right side (counts)
+          function handCount(pid) {
+            const h = (typeof pid === 'string' && Array.isArray((game.state.hands||{})[pid])) ? game.state.hands[pid] : [];
+            return h.length;
+          }
+          const othersPanel =
+            '<div class="space-y-2">' +
+              (teams.A || []).concat(teams.B || []).map(pid => {
+                const nm = players[pid]?.name || 'Player';
+                const mark = (pid === currentPid) ? ' (turn)' : '';
+                const cc = (pid === game.playerId) ? 'you' : (handCount(pid) + ' cards');
+                return '<div class="flex justify-between"><span>' + nm + mark + '</span><span class="text-gray-600">' + cc + '</span></div>';
+              }).join('') +
+            '</div>';
+
+          // my hand grid
+          const handGrid = (myHand || []).map(c => this.cardBadge(c, this.selectedCardId === c.id)).join('');
+
+          // action buttons
+          const btnDisabled = isMyTurn ? '' : 'disabled';
+          const drawDisabled = (!isMyTurn || (this.state.deck || []).length === 0) ? 'disabled' : '';
+          const discardDisabled = (!isMyTurn || !this.selectedCardId) ? 'disabled' : '';
+          const endDisabled = (!isMyTurn || !this.discardedThisTurn) ? 'disabled' : '';
+
+          mainPanel =
+            '<div class="space-y-6">' +
+              '<div class="grid grid-cols-1 md:grid-cols-2 gap-4">' +
+                '<div class="p-4 bg-blue-100 rounded"><h3 class="font-bold text-blue-800 mb-2">Team A</h3>' + teamAList + '</div>' +
+                '<div class="p-4 bg-red-100 rounded"><h3 class="font-bold text-red-800 mb-2">Team B</h3>' + teamBList + '</div>' +
+              '</div>' +
+              '<div class="p-3 rounded bg-yellow-50 border border-yellow-200 text-yellow-800">Current turn: ' + currentName + '</div>' +
+
+              '<div class="flex flex-col gap-4 md:flex-row">' +
+                '<div class="flex-1 p-4 bg-white rounded shadow">' +
+                  '<div class="flex items-center justify-between mb-3">' +
+                    '<h3 class="font-semibold">Your hand (' + myHand.length + ')</h3>' +
+                    '<div class="flex gap-2">' +
+                      '<button class="px-3 py-2 rounded bg-indigo-600 text-white disabled:bg-gray-400" ' + drawDisabled + ' onclick="game.drawCard()">Draw</button>' +
+                      '<button class="px-3 py-2 rounded bg-rose-600 text-white disabled:bg-gray-400" ' + discardDisabled + ' onclick="game.discardSelected()">Discard</button>' +
+                      '<button class="px-3 py-2 rounded bg-emerald-600 text-white disabled:bg-gray-400" ' + endDisabled + ' onclick="game.endTurn()">End Turn</button>' +
+                    '</div>' +
+                  '</div>' +
+                  '<div class="flex flex-wrap gap-2">' + handGrid + '</div>' +
+                  (this.msg ? ('<div class="mt-3 text-sm text-amber-700 bg-amber-50 p-2 rounded border border-amber-200">' + this.msg + '</div>') : '') +
+                '</div>' +
+
+                '<div class="w-full md:w-64 p-4 bg-white rounded shadow">' +
+                  '<h3 class="font-semibold mb-2">Discard (top)</h3>' +
+                  topBadge +
+                  '<hr class="my-3"/>' +
+                  '<h3 class="font-semibold mb-2">Players</h3>' +
+                  othersPanel +
+                '</div>' +
+              '</div>' +
+            '</div>';
+        }
+
+        const bodyContent =
+          '<div class="min-h-screen bg-gradient-to-br from-green-800 to-green-600 p-4">' +
+            '<div class="max-w-4xl mx-auto bg-white rounded-lg shadow-2xl p-6">' +
+              '<div class="flex items-center justify-between mb-6">' +
+                '<h1 class="text-3xl font-bold text-green-800">Biriba</h1>' +
+                '<button onclick="game.share()" class="px-4 py-2 bg-blue-600 text-white rounded hover:bg-blue-700">' +
+                  (this.copied ? '✓ Copied!' : '📋 Copy Link') +
+                '</button>' +
+              '</div>' +
+              mainPanel +
+            '</div>' +
+          '</div>';
+
+        document.getElementById('root').innerHTML = bodyContent;
+      }
+    }
+
+    const game = new Game();
+    window.game = game;
+    game.init();
+  </script>
+</body>
+</html>
